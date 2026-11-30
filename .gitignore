@@ -1,0 +1,42 @@
+# Platform-Tools binaries are fetched by get-platform-tools.sh, never committed
+# (Android SDK License forbids redistribution)
+platform-tools/
+adb
+fastboot
+mke2fs
+mke2fs.conf
+make_f2fs
+make_f2fs_casefold
+e2fsdroid
+lib64/
+
+# Phone backups: personal files, app APKs, device serial in every file name
+backups/
+restore/
+*.tar
+*.tar.sha256
+*.apk
+
+# Sanitization logs and certificates: device serial, build, operator name
+reports/
+*.log
+*-certificate.txt
+
+# Downloads and OS clutter
+*.zip
+.DS_Store
+
+# --- secrets (secrets-manager skill) ---
+# Real values never enter git. Templates (*.example) do, so a fresh clone shows what to fill in.
+.env
+.env.*
+!.env.example
+**/secret/*
+**/secrets/*
+!**/secret/*.example
+!**/secret/*.example.*
+!**/secrets/*.example
+!**/secrets/*.example.*
+*.pem
+*.key
+*.p12
