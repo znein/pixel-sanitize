@@ -75,7 +75,27 @@ done
 ready="$("$ADB" devices | awk 'NR > 1 && $2 == "device" {print $1}')"
 if [ -z "$SERIAL" ]; then
     count="$(echo "$ready" | grep -c .)"
-    [ "$count" -eq 0 ] && die "No authorized phone found. Turn on USB debugging, connect, tap Allow."
+    if [ "$count" -eq 0 ]; then
+        cat <<'EOF'
+
+How to turn on USB debugging:
+
+  1. Open Settings > About phone.
+  2. Scroll to the bottom and tap "Build number" 7 times. Enter your PIN if
+     asked. You'll see "You are now a developer!"
+  3. Go back to Settings > System > Developer options.
+  4. Turn on "USB debugging" and tap OK.
+  5. Plug the phone into this Mac with a USB cable that carries data
+     (charge-only cables won't work).
+  6. On the phone, "Allow USB debugging?" appears. Tick "Always allow from
+     this computer", then tap Allow.
+
+No prompt? Unplug and replug the cable, unlock the phone, or in Developer
+options tap "Revoke USB debugging authorizations" and plug in again.
+
+EOF
+        die "No authorized phone found. Follow the steps above, then rerun."
+    fi
     [ "$count" -gt 1 ] && die "More than one phone connected. Pick one with -s SERIAL."
     SERIAL="$ready"
 else
