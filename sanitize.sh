@@ -9,8 +9,12 @@
 #
 # Full mode (default) destroys the keys more than once:
 #   1. bootloader unlock  -> device wipe, Titan M key erase
-#   2. fastboot -w        -> format userdata + metadata (if format helpers present)
+#   2. fastboot -w        -> erase userdata + metadata (if format helpers present)
 #   3. bootloader relock  -> device wipe, Titan M key erase (the final factory reset)
+#
+# Verify mode (--verify) runs afterwards: set the phone up offline, turn on USB
+# debugging, and it checks over adb that nothing is left, adds the results to
+# the certificate, then guides one last Settings factory reset for the buyer.
 #
 # Settings mode (--settings-reset) is the fallback for phones whose bootloader
 # cannot be unlocked (for example carrier-locked units): it walks you through
@@ -32,7 +36,7 @@ REPORT_DIR="$HERE/reports"
 STAMP="$(date +%Y%m%dT%H%M%S%z)"
 LOG="$REPORT_DIR/$STAMP-sanitize.log"
 
-MODE="full"        # full | check | settings
+MODE="full"        # full | check | settings | verify
 FILL=0
 SERIAL=""
 MIN_BATTERY=30
@@ -101,6 +105,17 @@ unlocked_is() { [ "$(fbvar unlocked)" = "$1" ]; }
 
 adb_online() { [ "$("$ADB" -s "$SERIAL" get-state 2>/dev/null)" = "device" ]; }
 
+# True only when the phone stays off adb for ~6 s, so a USB blip isn't taken
+# as the phone rebooting into a factory reset.
+adb_gone() {
+    local i
+    for i in 1 2 3; do
+        adb_online && return 1
+        sleep 2
+    done
+    return 0
+}
+
 # wait_for <seconds> <command...>: poll every 2 s until the command succeeds.
 wait_for() {
     local limit=$1 waited=0
@@ -124,6 +139,10 @@ Usage: ./sanitize.sh [options]
                      Settings factory reset (still a cryptographic erase).
   --fill             Before erasing, fill free space with data and delete it
                      (defense in depth; adds 5-30 minutes).
+  --verify           After sanitizing: set the phone up offline (no Google
+                     account, no Wi-Fi), turn on USB debugging, then run this.
+                     Checks the phone is empty, adds the results to the
+                     certificate, then guides a final factory reset.
   -s SERIAL          Pick a device when more than one is connected.
   -h, --help         Show this help.
 
@@ -137,6 +156,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --check) MODE="check" ;;
         --settings-reset) MODE="settings" ;;
+        --verify) MODE="verify" ;;
         --fill) FILL=1 ;;
         -s)
             shift
@@ -175,6 +195,27 @@ check_tools() {
     log "adb $ADB_VER, fastboot $FASTBOOT_VER"
 }
 
+usb_debug_help() {
+    cat <<'EOF'
+
+How to turn on USB debugging (needed again after every factory reset):
+
+  1. Open Settings > About phone.
+  2. Scroll to the bottom and tap "Build number" 7 times. Enter your PIN if
+     asked. You'll see "You are now a developer!"
+  3. Go back to Settings > System > Developer options.
+  4. Turn on "USB debugging" and tap OK.
+  5. Plug the phone into this Mac with a USB cable that carries data
+     (charge-only cables won't work).
+  6. On the phone, "Allow USB debugging?" appears. Tick "Always allow from
+     this computer", then tap Allow.
+
+No prompt? Unplug and replug the cable, unlock the phone, or in Developer
+options tap "Revoke USB debugging authorizations" and plug in again.
+
+EOF
+}
+
 pick_device() {
     "$ADB" start-server >/dev/null 2>&1
     local ready unauth count
@@ -192,7 +233,8 @@ pick_device() {
         if "$FASTBOOT" devices 2>/dev/null | grep -q .; then
             die "A phone is in bootloader (fastboot) mode. Boot it into Android first so preflight checks can run."
         fi
-        die "No phone found. Enable Developer options > USB debugging, connect a data-capable USB cable, then rerun."
+        usb_debug_help
+        die "No phone found. Follow the steps above, then rerun."
     fi
     [ "$count" -gt 1 ] && die "More than one phone connected ($(echo "$ready" | tr '\n' ' ')). Pick one with -s SERIAL."
     SERIAL="$ready"
@@ -448,7 +490,7 @@ full_erase() {
     say ""
     say "Watch the phone: it should NOT show an orange 'bootloader is unlocked' or yellow"
     say "'different operating system' warning, and it should end on the Welcome / 'Hi there' screen."
-    say "Do not sign in. Hold Power and choose Power off when you see it."
+    say "Do not sign in."
     if confirm "Did it boot to the Welcome screen with no warning?"; then
         VISUAL_OK="confirmed by operator: Welcome screen, no boot warning"
     else
@@ -467,7 +509,7 @@ settings_erase() {
     say "  If offered, tick 'Erase eSIMs'. Confirm with your PIN, then Erase all data."
     adbs shell am start -a android.settings.SETTINGS >/dev/null 2>&1
     log "Waiting for the phone to start its reset (adb will disconnect)..."
-    if ! wait_for 900 sh -c "! \"$ADB\" -s \"$SERIAL\" get-state 2>/dev/null | grep -qx device"; then
+    if ! wait_for 900 adb_gone; then
         die "Phone stayed connected for 15 minutes; reset not started."
     fi
     log "Phone disconnected: reset started."
@@ -537,11 +579,221 @@ EOF
     log "Certificate written: $cert"
 }
 
+# ----------------------------------------------------------- verify mode ----
+
+VERIFY_BODY=""
+VERIFY_FAILS=0
+VERIFY_WARNS=0
+OEM_OFF=0          # set by final_reset when the operator confirms
+FINAL_RESET_OK=0   # set by final_reset when the Welcome screen is confirmed
+
+# vline STATUS LABEL DETAIL: one result line, shown, logged and kept for the certificate.
+vline() {
+    local line
+    line="$(printf '  %-4s  %-24s %s' "$1" "$2" "$3")"
+    say "$line"
+    VERIFY_BODY="$VERIFY_BODY$line
+"
+    case "$1" in
+        FAIL) VERIFY_FAILS=$((VERIFY_FAILS + 1)) ;;
+        WARN) VERIFY_WARNS=$((VERIFY_WARNS + 1)) ;;
+    esac
+}
+
+# vcheck CONDITION_RESULT(0|1) LABEL DETAIL [WARN]: PASS when 1, else FAIL (or WARN).
+vcheck() {
+    if [ "$1" -eq 1 ]; then
+        vline PASS "$2" "$3"
+    else
+        vline "${4:-FAIL}" "$2" "$3"
+    fi
+}
+
+verify_device() {
+    say ""
+    say "Verifying $SERIAL (read-only; nothing on the phone is changed)"
+    say ""
+
+    MODEL="$(prop ro.product.model)"
+    vline INFO "Device" "$(prop ro.product.manufacturer) $MODEL ($(prop ro.product.device)), Android $(prop ro.build.version.release)"
+
+    local vb locked
+    vb="$(prop ro.boot.verifiedbootstate)"
+    locked="$(prop ro.boot.flash.locked)"
+    vcheck "$([ "$vb" = "green" ] && [ "$locked" = "1" ] && echo 1 || echo 0)" \
+        "Bootloader / boot" "locked=$locked, verified boot=$vb"
+
+    local cs ct
+    cs="$(prop ro.crypto.state)"
+    ct="$(prop ro.crypto.type)"
+    vcheck "$([ "$cs" = "encrypted" ] && [ "$ct" = "file" ] && echo 1 || echo 0)" \
+        "Encryption" "state=$cs, type=$ct"
+
+    local google all
+    google="$(count_google_accounts)"
+    all="$(adbs shell dumpsys account 2>/dev/null | tr -d '\r' | grep -c 'Account {name=' || true)"
+    vcheck "$([ "$google" -eq 0 ] && echo 1 || echo 0)" "Google accounts" "$google"
+    vcheck "$([ "$all" -eq 0 ] && echo 1 || echo 0)" "Accounts (any app)" "$all" WARN
+
+    local users
+    users="$(adbs shell pm list users 2>/dev/null | tr -d '\r' | grep -c 'UserInfo{' || true)"
+    vcheck "$([ "$users" -eq 1 ] && echo 1 || echo 0)" "Users / profiles" "$users (expect 1: no work profile, Private Space or guest)"
+
+    local apps napps
+    apps="$(adbs shell pm list packages -3 2>/dev/null | tr -d '\r' | sed 's/^package://' | sort)"
+    napps="$(echo "$apps" | grep -c . || true)"
+    vcheck "$([ "$napps" -eq 0 ] && echo 1 || echo 0)" "User-installed apps" "$napps" WARN
+    # Here-strings, not "| while", so vline's additions survive (no subshell).
+    if [ "$napps" -gt 0 ]; then
+        while read -r a; do vline "" "" "  $a"; done <<<"$(echo "$apps" | sed -n '1,20p')"
+    fi
+
+    # Android creates stub files on its own during setup: .nomedia markers,
+    # thumbnail database ids, and preinstalled apps' caches. Count those
+    # separately so only files a person could have put there raise a WARN.
+    # head and wc run on the phone so no local pipe closes early under pipefail.
+    local nfiles nstubs files
+    local find_user="find /storage/emulated/0/ -type f ! -name .nomedia ! -name .database_uuid ! -path '*/Android/data/*/cache/*' 2>/dev/null"
+    nfiles="$(adbs shell "$find_user | wc -l" | tr -d '\r ')"
+    nstubs="$(adbs shell 'find /storage/emulated/0/ -type f 2>/dev/null | wc -l' | tr -d '\r ')"
+    nstubs=$((${nstubs:-0} - ${nfiles:-0}))
+    vcheck "$([ "${nfiles:-1}" -eq 0 ] && echo 1 || echo 0)" "Files in shared storage" \
+        "${nfiles:-unknown} (ignoring $nstubs Android stub/cache files)" WARN
+    if [ "${nfiles:-0}" -gt 0 ]; then
+        files="$(adbs shell "$find_user | head -20" | tr -d '\r')"
+        while read -r f; do vline "" "" "  ${f#/storage/emulated/0/}"; done <<<"$files"
+    fi
+
+    local used_kb
+    used_kb="$(adbs shell df -k /data 2>/dev/null | tr -d '\r' | awk 'NR == 2 {print $3}')"
+    vline INFO "Storage used (/data)" "$((${used_kb:-0} / 1048576)) GiB (system and preinstalled apps only)"
+
+    local wifi nwifi
+    wifi="$(adbs shell cmd wifi list-networks 2>/dev/null | tr -d '\r')"
+    if echo "$wifi" | grep -qi 'no networks'; then
+        nwifi=0
+    else
+        nwifi="$(echo "$wifi" | awk 'NR > 1 && NF' | grep -c . || true)"
+    fi
+    vcheck "$([ "$nwifi" -eq 0 ] && echo 1 || echo 0)" "Saved Wi-Fi networks" "$nwifi" WARN
+
+    local pdb frp
+    pdb="$(adbs shell dumpsys persistent_data_block 2>/dev/null | tr -d '\r')"
+    frp="$(echo "$pdb" | awk -F': ' '/^FRP state:/ {print $2; exit}')"
+    if [ -n "$frp" ]; then
+        vcheck "$([ "$frp" = "false" ] && echo 1 || echo 0)" "Factory Reset Protection" "active=$frp"
+    else
+        vline INFO "Factory Reset Protection" "not reported; check on the Welcome screen after the final reset"
+    fi
+
+    say ""
+    local result
+    if [ "$VERIFY_FAILS" -gt 0 ]; then
+        result="FAIL ($VERIFY_FAILS failed, $VERIFY_WARNS warnings)"
+    else
+        result="PASS ($VERIFY_WARNS warnings)"
+    fi
+    log "Verification result: $result"
+    [ "$VERIFY_WARNS" -gt 0 ] &&
+        say "Warnings are expected only if you added something during setup (Wi-Fi, an app, a file)."
+
+    local cert target
+    cert="$(ls -t "$REPORT_DIR"/*-"$SERIAL"-certificate.txt 2>/dev/null | head -1 || true)"
+    if [ -n "$cert" ]; then
+        target="$cert"
+    else
+        target="$REPORT_DIR/$STAMP-$SERIAL-verification.txt"
+        say "No earlier certificate for $SERIAL; writing a standalone verification report."
+    fi
+    {
+        echo ""
+        echo "POST-SANITIZATION VERIFICATION"
+        echo "  Performed:               $(ts) with ./sanitize.sh --verify"
+        echo "  Method:                  phone set up offline (no Google account), inspected over adb"
+        printf '%s' "$VERIFY_BODY"
+        echo "  Result:                  $result"
+    } >>"$target"
+    chmod 600 "$target" "$LOG" 2>/dev/null
+    log "Verification added to: $target"
+
+    if [ "$VERIFY_FAILS" -gt 0 ]; then
+        say "Something failed. Don't sell the phone yet: rerun ./sanitize.sh, then verify again."
+        return 0
+    fi
+
+    final_reset "$target"
+}
+
+# Last factory reset after verifying, so the buyer gets the phone at the Welcome screen.
+final_reset() {
+    local target=$1 outcome oem
+    # OEM unlocking lives in the persistent data block and survives factory
+    # resets. Left on, anyone could unlock the bootloader and skip the buyer's
+    # Factory Reset Protection, so it goes back off before the phone is sold.
+    say ""
+    say "Turn OEM unlocking back OFF for the buyer (it survives factory resets):"
+    say "  Settings > System > Developer options > OEM unlocking > off"
+    adbs shell am start -a android.settings.APPLICATION_DEVELOPMENT_SETTINGS >/dev/null 2>&1
+    if confirm "Is OEM unlocking switched off?"; then
+        oem="off (operator confirmed)"
+        OEM_OFF=1
+    else
+        oem="LEFT ON - turn off before sale"
+        say "Turn it off before selling: with it on, a thief can wipe the phone past the buyer's FRP."
+    fi
+    echo "  OEM unlocking:           $oem ($(ts))" >>"$target"
+    log "OEM unlocking: $oem"
+
+    say ""
+    if ! confirm "Run the final factory reset now (recommended; also clears the setup you just did)?"; then
+        echo "  Final reset:             not done by this script ($(ts))" >>"$target"
+        say "Before selling, run Settings > System > Reset options > Erase all data (factory reset)."
+        return 0
+    fi
+    say "On the phone: Settings > System > Reset options > Erase all data (factory reset) > Erase all data."
+    adbs shell am start -a android.settings.SETTINGS >/dev/null 2>&1
+    log "Waiting for the phone to start its reset (adb will disconnect)..."
+    if ! wait_for 900 adb_gone; then
+        echo "  Final reset:             not started within 15 minutes ($(ts))" >>"$target"
+        die "Phone stayed connected for 15 minutes; reset not started."
+    fi
+    log "Phone disconnected: final reset started."
+    say "Wait for the Welcome / 'Hi there' screen. Do not set it up."
+    if confirm "Did it reach the Welcome screen?"; then
+        FINAL_RESET_OK=1
+        outcome="done; operator confirmed Welcome screen"
+    else
+        outcome="started; Welcome screen NOT confirmed - check before sale"
+    fi
+    echo "  Final reset:             Settings factory reset at $(ts), $outcome" >>"$target"
+    log "Final reset: $outcome"
+}
+
 # ------------------------------------------------------------------ main ----
 
 check_tools
 pick_device
 log "Using device $SERIAL"
+
+if [ "$MODE" = "verify" ]; then
+    verify_device
+    say ""
+    if [ "$VERIFY_FAILS" -gt 0 ]; then
+        log "NOT finished: $VERIFY_FAILS check(s) failed. Don't sell the phone yet."
+        exit 1
+    fi
+    if [ "$OEM_OFF" -ne 1 ] || [ "$FINAL_RESET_OK" -ne 1 ]; then
+        log "NOT finished yet:"
+        [ "$OEM_OFF" -ne 1 ] && say "  - Turn OEM unlocking off (Settings > System > Developer options)."
+        [ "$FINAL_RESET_OK" -ne 1 ] && say "  - Run Settings > System > Reset options > Erase all data and wait for the Welcome screen."
+        say "  Or rerun ./sanitize.sh --verify after setting the phone up offline again."
+        exit 1
+    fi
+    log "Done. Phone is verified, OEM unlocking is off, and it's at the Welcome screen, ready to sell."
+    say "Last step from any browser: myaccount.google.com > Security > Your devices > remove this phone."
+    exit 0
+fi
+
 preflight
 
 require_accounts_removed
@@ -559,5 +811,16 @@ fi
 
 write_certificate
 say ""
-log "Done. Phone is sanitized and factory-fresh."
-say "Last step from any browser: myaccount.google.com > Security > Your devices > remove this phone."
+log "Sanitization finished. Not ready to sell yet - verify next."
+say ""
+if [ "$MODE" = "full" ]; then
+    say "OEM unlocking is still ON (it survives factory resets). --verify has you turn it off."
+    say ""
+fi
+say "Next:"
+say "  1. On the phone, finish setup OFFLINE: skip Wi-Fi, skip Google sign-in, no screen lock."
+say "  2. Turn on USB debugging again (Settings > About phone > tap Build number 7 times,"
+say "     then Settings > System > Developer options > USB debugging) and tap Allow."
+say "  3. Run: ./sanitize.sh --verify"
+say "     It checks the phone is empty, has you turn OEM unlocking off, and runs the"
+say "     final factory reset for the buyer."

@@ -112,6 +112,39 @@ on the phone **before** you sanitize:
 
 During steps 1 and 3, use the phone's volume keys to pick the option, then press Power.
 
+## Verify afterwards
+
+When the phone reaches the Welcome screen:
+
+1. Set it up **offline**: skip Wi-Fi, skip the Google sign-in, and set no screen lock.
+2. Turn on Developer options and USB debugging, connect, and tap **Allow**.
+3. Run:
+
+```bash
+./sanitize.sh --verify
+```
+
+It runs read-only checks over adb, printing PASS, WARN or FAIL for each:
+
+| Check | Expect |
+|---|---|
+| Bootloader / boot | locked, verified boot green |
+| Encryption | file-based, encrypted |
+| Google accounts / any accounts | 0 |
+| Users / profiles | 1 (no work profile, Private Space or guest) |
+| User-installed apps | 0 |
+| Files in shared storage | 0 |
+| Saved Wi-Fi networks | 0 |
+| Factory Reset Protection | not active |
+
+It adds the results to the certificate for that serial number. Then it has you
+turn **OEM unlocking** back off (the switch survives factory resets, and if it's
+left on, anyone could unlock the bootloader and skip the buyer's Factory Reset
+Protection) and walks you through one last Settings factory reset, so the buyer
+starts at the Welcome screen. That reset also clears the offline setup. A WARN only means something
+was added during setup, such as Wi-Fi or a file. Any FAIL means don't sell the
+phone yet.
+
 ## Limits
 
 - Carrier-locked Pixels (for example Verizon) can't turn on OEM unlocking. Use
