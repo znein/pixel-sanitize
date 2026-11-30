@@ -83,7 +83,9 @@ adbs() { "$ADB" -s "$SERIAL" "$@"; }
 prop() { adbs shell getprop "$1" 2>/dev/null | tr -d '\r'; }
 
 fb_present() {
-    "$FASTBOOT" devices 2>/dev/null | awk '{print $1}' | grep -qx "$SERIAL"
+    local list
+    list="$("$FASTBOOT" devices 2>/dev/null | awk '{print $1}')"
+    echo "$list" | grep -qx "$SERIAL"
 }
 
 fbs() { "$FASTBOOT" -s "$SERIAL" "$@"; }
@@ -199,7 +201,9 @@ pick_device() {
 # ------------------------------------------------------------- preflight ----
 
 count_google_accounts() {
-    adbs shell dumpsys account 2>/dev/null | tr -d '\r' | grep -c 'type=com.google}' || true
+    # Only real accounts ("Account {name=..., type=com.google}"), not the
+    # "AuthenticatorDescription {type=com.google}" service line every phone has.
+    adbs shell dumpsys account 2>/dev/null | tr -d '\r' | grep -c 'Account {name=.*type=com\.google}' || true
 }
 
 preflight() {
@@ -234,7 +238,11 @@ preflight() {
     say "  Encryption:        state=${CRYPTO_STATE:-unknown} type=${CRYPTO_TYPE:-unknown} metadata=${METADATA_ENC:-unknown}"
     say "  StrongBox (Titan): $STRONGBOX"
     say "  Battery:           ${battery:-unknown}%"
-    say "  OEM unlocking:     $([ "$oem_allowed" = "1" ] && echo allowed || echo "not allowed")"
+    case "$oem_allowed" in
+        1) say "  OEM unlocking:     allowed" ;;
+        0) say "  OEM unlocking:     not allowed" ;;
+        *) say "  OEM unlocking:     not reported by this Android version (bootloader checks it)" ;;
+    esac
     say "  Google accounts:   $GOOGLE_ACCOUNTS"
     say ""
 
@@ -260,7 +268,7 @@ preflight() {
     if [ "$GOOGLE_ACCOUNTS" -gt 0 ]; then
         log "TODO: $GOOGLE_ACCOUNTS Google account(s) still signed in (Factory Reset Protection would lock the buyer out)."
     fi
-    if [ "$MODE" = "full" ] && [ "$oem_allowed" != "1" ]; then
+    if [ "$MODE" = "full" ] && [ "$oem_allowed" = "0" ]; then
         log "TODO: OEM unlocking is off. Turn it on in Developer options (or use --settings-reset)."
     fi
     if [ "$MODE" = "check" ]; then
@@ -304,6 +312,18 @@ require_esim_handled() {
 }
 
 require_oem_unlock() {
+    if [ -z "$(prop sys.oem_unlock_allowed)" ]; then
+        # Newer Android (17+) no longer exposes the switch to adb. Ask the operator;
+        # the bootloader's get_unlock_ability check in full_erase is the real gate.
+        say ""
+        say "Turn on OEM unlocking: Settings > System > Developer options > OEM unlocking."
+        say "(This Android version doesn't report the switch to adb; the bootloader double-checks it.)"
+        adbs shell am start -a android.settings.APPLICATION_DEVELOPMENT_SETTINGS >/dev/null 2>&1
+        confirm "Is OEM unlocking switched on?" ||
+            die "Stopped: OEM unlocking is off. If it's greyed out, use ./sanitize.sh --settings-reset."
+        log "OEM unlocking: operator confirmed; bootloader will verify before unlocking."
+        return 0
+    fi
     while [ "$(prop sys.oem_unlock_allowed)" != "1" ]; do
         say ""
         say "Turn on OEM unlocking: Settings > System > Developer options > OEM unlocking."
@@ -363,7 +383,10 @@ full_erase() {
     log "Phone is in fastboot mode (product: $(fbvar product))."
 
     unlocked_is "no" || die "Bootloader is not reporting locked; stopping to avoid a mismatched state."
-    if ! fbs flashing get_unlock_ability 2>&1 | grep -q 'get_unlock_ability: 1'; then
+    local ability
+    ability="$(fbs flashing get_unlock_ability 2>&1 || true)"
+    log "Bootloader: $(echo "$ability" | tr -d '\r' | grep 'get_unlock_ability' | head -1)"
+    if ! echo "$ability" | grep -q 'get_unlock_ability: 1'; then
         log "Bootloader says it cannot be unlocked. Rebooting back to Android."
         fbs reboot >/dev/null 2>&1
         die "Use ./sanitize.sh --settings-reset for this phone."
@@ -383,9 +406,18 @@ full_erase() {
         say ""
         say "STEP 2 of 3 - Format userdata and metadata"
         log "Sending: fastboot -w"
-        if fbs -w 2>&1 | tee -a "$LOG"; then
-            FASTBOOT_W="done (userdata + metadata formatted)"
+        local wout
+        if wout="$(fbs -w 2>&1)"; then
+            echo "$wout" | tee -a "$LOG"
+            # Pixel bootloaders report the partitions as "raw", so fastboot erases
+            # without formatting and Android formats them on first boot.
+            case "$wout" in
+                *"not automatically formatting"*)
+                    FASTBOOT_W="done (userdata + metadata erased; Android formats them on first boot)" ;;
+                *) FASTBOOT_W="done (userdata + metadata erased and formatted)" ;;
+            esac
         else
+            echo "$wout" | tee -a "$LOG"
             FASTBOOT_W="failed (not needed: steps 1 and 3 each wipe the phone)"
         fi
         log "Step 2: fastboot -w $FASTBOOT_W"
